@@ -1,0 +1,1008 @@
+diff --git a/crates/gpui/src/backdrop_filter.rs b/crates/gpui/src/backdrop_filter.rs
+new file mode 100644
+index 0000000..4608bc8
+--- /dev/null
++++ b/crates/gpui/src/backdrop_filter.rs
+@@ -0,0 +1,94 @@
++//! Filters that draw a shape from what the window has already drawn beneath it.
++
++use crate::{Hsla, Pixels, Point, px};
++
++/// How [`Window::paint_backdrop_filter`](crate::Window::paint_backdrop_filter)
++/// fills its shape from the content painted before it.
++///
++/// Only the Metal renderer draws these. Other renderers skip them.
++#[derive(Clone, Copy, Debug, PartialEq)]
++pub enum BackdropFilter {
++    /// A pane of glass that blurs and bends what is behind it.
++    Glass(Glass),
++    /// A ring-shaped wave that displaces what is behind it.
++    Ripple(Ripple),
++}
++
++/// A pane of glass: the backdrop is blurred, bent near the pane's edge as if
++/// by a rounded bezel, tinted, and lit along its rim.
++#[derive(Clone, Copy, Debug, PartialEq)]
++pub struct Glass {
++    /// The radius of the blur applied to the backdrop.
++    pub blur_radius: Pixels,
++    /// How far the bezel displaces the backdrop at the pane's very edge.
++    pub refraction: Pixels,
++    /// The width of the curved bezel, measured inward from the edge.
++    pub bezel_width: Pixels,
++    /// How much the three color channels separate within the bezel, as a
++    /// fraction of the refraction. Zero disables the separation.
++    pub chromatic_aberration: f32,
++    /// A multiplier on the backdrop's saturation. One leaves it unchanged.
++    pub saturation: f32,
++    /// A color mixed over the backdrop, by its alpha.
++    pub tint: Hsla,
++    /// The strength of the highlight along the rim, from zero to one.
++    pub highlight: f32,
++}
++
++impl Default for Glass {
++    fn default() -> Self {
++        Self {
++            blur_radius: px(6.),
++            refraction: px(28.),
++            bezel_width: px(22.),
++            chromatic_aberration: 0.12,
++            saturation: 1.4,
++            tint: Hsla {
++                h: 0.,
++                s: 0.,
++                l: 1.,
++                a: 0.08,
++            },
++            highlight: 0.6,
++        }
++    }
++}
++
++/// A circular wave. Animate `radius` to make it travel.
++#[derive(Clone, Copy, Debug, PartialEq)]
++pub struct Ripple {
++    /// The center of the wave, in window coordinates.
++    pub center: Point<Pixels>,
++    /// The radius of the wave's crest.
++    pub radius: Pixels,
++    /// The width of the band around the crest that is distorted.
++    pub width: Pixels,
++    /// The furthest the wave displaces the backdrop.
++    pub amplitude: Pixels,
++    /// How much the three color channels separate, as a fraction of the amplitude.
++    pub chromatic_aberration: f32,
++    /// The color of the crest, added by its alpha.
++    pub color: Hsla,
++    /// How strongly the area the wave has passed over is tinted with
++    /// `color`, from zero to one.
++    pub fill: f32,
++}
++
++impl Default for Ripple {
++    fn default() -> Self {
++        Self {
++            center: Point::default(),
++            radius: px(0.),
++            width: px(90.),
++            amplitude: px(36.),
++            chromatic_aberration: 0.25,
++            color: Hsla {
++                h: 0.6,
++                s: 0.9,
++                l: 0.6,
++                a: 0.5,
++            },
++            fill: 0.,
++        }
++    }
++}
+diff --git a/crates/gpui/src/bounds_tree.rs b/crates/gpui/src/bounds_tree.rs
+index cdbc5ba..60a7dd7 100644
+--- a/crates/gpui/src/bounds_tree.rs
++++ b/crates/gpui/src/bounds_tree.rs
+@@ -930,7 +930,7 @@ mod tests {
+     const ITEM_COUNT: usize = 2_500;
+     const INVARIANT_CHECK_INTERVAL: usize = 97;
+ 
+-    const ALL_KINDS: [PrimitiveKind; 9] = [
++    const ALL_KINDS: [PrimitiveKind; 10] = [
+         PrimitiveKind::Shadow,
+         PrimitiveKind::Quad,
+         PrimitiveKind::Path,
+@@ -940,6 +940,7 @@ mod tests {
+         PrimitiveKind::PolychromeSprite,
+         PrimitiveKind::Surface,
+         PrimitiveKind::NativeView,
++        PrimitiveKind::BackdropEffect,
+     ];
+ 
+     #[derive(Clone, Copy, Debug)]
+diff --git a/crates/gpui/src/gpui.rs b/crates/gpui/src/gpui.rs
+index 012d6a1..a235d55 100644
+--- a/crates/gpui/src/gpui.rs
++++ b/crates/gpui/src/gpui.rs
+@@ -47,6 +47,7 @@ mod path_builder;
+ mod path_winding;
+ mod platform;
+ mod platform_scheduler;
++mod backdrop_filter;
+ mod scene;
+ mod shared_uri;
+ mod spring;
+@@ -136,6 +137,7 @@ pub(crate) use path_winding::*;
+ pub use platform::*;
+ pub use profiler::*;
+ pub use refineable::*;
++pub use backdrop_filter::*;
+ pub use scene::*;
+ pub use shared_uri::*;
+ pub use spring::*;
+diff --git a/crates/gpui/src/scene.rs b/crates/gpui/src/scene.rs
+index b9f2d82..42a1674 100644
+--- a/crates/gpui/src/scene.rs
++++ b/crates/gpui/src/scene.rs
+@@ -64,6 +64,7 @@ pub struct Scene {
+     pub polychrome_sprites: Vec<PolychromeSprite>,
+     pub surfaces: Vec<PaintSurface>,
+     pub native_views: Vec<PaintNativeView>,
++    pub backdrop_effects: Vec<BackdropEffect>,
+     animations: Vec<SpriteAnimation>,
+ }
+ 
+@@ -83,6 +84,7 @@ impl Scene {
+         self.polychrome_sprites.clear();
+         self.surfaces.clear();
+         self.native_views.clear();
++        self.backdrop_effects.clear();
+         self.animations.clear();
+     }
+ 
+@@ -138,7 +140,7 @@ impl Scene {
+             primitives: SmallVec::new(),
+             bounds: Bounds::default(),
+             max_kind: PrimitiveKind::Shadow,
+-            max_shared_kind: PrimitiveKind::NativeView,
++            max_shared_kind: PrimitiveKind::BackdropEffect,
+             has_native_view: false,
+         });
+         self.paint_operations.push(PaintOperation::StartLayer);
+@@ -186,7 +188,7 @@ impl Scene {
+                 continue;
+             };
+             let primitive = primitive.clone();
+-            if primitive.kind() == PrimitiveKind::NativeView {
++            if primitive.kind() >= PrimitiveKind::NativeView {
+                 self.insert_layer_part(std::mem::take(&mut part));
+                 self.insert_layer_part(vec![primitive]);
+             } else {
+@@ -202,7 +204,7 @@ impl Scene {
+         };
+         let mut bounds = first.clipped_bounds();
+         let mut max_kind = PrimitiveKind::Shadow;
+-        let mut max_shared_kind = PrimitiveKind::NativeView;
++        let mut max_shared_kind = PrimitiveKind::BackdropEffect;
+         for primitive in &primitives {
+             let kind = primitive.kind();
+             bounds = bounds.join(&primitive.clipped_bounds());
+@@ -235,7 +237,7 @@ impl Scene {
+             layer.bounds = layer.bounds.join(&clipped_bounds);
+             layer.max_kind = layer.max_kind.max(kind);
+             layer.max_shared_kind = layer.max_shared_kind.min(kind.max_shared_kind());
+-            layer.has_native_view |= kind == PrimitiveKind::NativeView;
++            layer.has_native_view |= kind >= PrimitiveKind::NativeView;
+             let index = self.paint_operations.len();
+             match layer.primitives.last_mut() {
+                 Some(range) if range.end == index => range.end += 1,
+@@ -280,6 +282,9 @@ impl Scene {
+                 order,
+                 ..native_view
+             }),
++            Primitive::BackdropEffect(effect) => self
++                .backdrop_effects
++                .push(BackdropEffect { order, ..effect }),
+         }
+     }
+ 
+@@ -323,6 +328,7 @@ impl Scene {
+         self.native_views
+             .sort_by_key(|native_view| native_view.order);
+         self.keep_first_painted_native_views();
++        self.backdrop_effects.sort_by_key(|effect| effect.order);
+ 
+         // Sorting moved the sprites, so animations learn where theirs ended up.
+         if !self.animations.is_empty() {
+@@ -389,6 +395,8 @@ impl Scene {
+             surfaces_iter: self.surfaces.iter().peekable(),
+             native_views_start: 0,
+             native_views_iter: self.native_views.iter().peekable(),
++            backdrop_effects_start: 0,
++            backdrop_effects_iter: self.backdrop_effects.iter().peekable(),
+         }
+     }
+ }
+@@ -463,6 +471,9 @@ pub(crate) enum PrimitiveKind {
+     PolychromeSprite,
+     Surface,
+     NativeView,
++    /// Reads back everything drawn before it. Kept last so that it is drawn
++    /// after every other kind that shares its draw order.
++    BackdropEffect,
+ }
+ 
+ impl PrimitiveKind {
+@@ -477,6 +488,9 @@ impl PrimitiveKind {
+             Self::MonochromeSprite => Self::Underline,
+             Self::SubpixelSprite => Self::MonochromeSprite,
+             Self::PolychromeSprite => Self::SubpixelSprite,
++            // An effect can't share an order with an effect it overlaps,
++            // because it has to see that one's output.
++            Self::BackdropEffect => Self::NativeView,
+             kind => kind,
+         }
+     }
+@@ -500,6 +514,7 @@ pub enum Primitive {
+     PolychromeSprite(PolychromeSprite),
+     Surface(PaintSurface),
+     NativeView(PaintNativeView),
++    BackdropEffect(BackdropEffect),
+ }
+ 
+ #[expect(missing_docs)]
+@@ -515,6 +530,7 @@ impl Primitive {
+             Primitive::PolychromeSprite(_) => PrimitiveKind::PolychromeSprite,
+             Primitive::Surface(_) => PrimitiveKind::Surface,
+             Primitive::NativeView(_) => PrimitiveKind::NativeView,
++            Primitive::BackdropEffect(_) => PrimitiveKind::BackdropEffect,
+         }
+     }
+ 
+@@ -529,6 +545,7 @@ impl Primitive {
+             Primitive::PolychromeSprite(sprite) => &sprite.bounds,
+             Primitive::Surface(surface) => &surface.bounds,
+             Primitive::NativeView(native_view) => &native_view.bounds,
++            Primitive::BackdropEffect(effect) => &effect.bounds,
+         }
+     }
+ 
+@@ -557,6 +574,7 @@ impl Primitive {
+             Primitive::PolychromeSprite(sprite) => &sprite.content_mask,
+             Primitive::Surface(surface) => &surface.content_mask,
+             Primitive::NativeView(native_view) => &native_view.content_mask,
++            Primitive::BackdropEffect(effect) => &effect.content_mask,
+         }
+     }
+ }
+@@ -587,6 +605,8 @@ struct BatchIterator<'a> {
+     surfaces_iter: Peekable<slice::Iter<'a, PaintSurface>>,
+     native_views_start: usize,
+     native_views_iter: Peekable<slice::Iter<'a, PaintNativeView>>,
++    backdrop_effects_start: usize,
++    backdrop_effects_iter: Peekable<slice::Iter<'a, BackdropEffect>>,
+ }
+ 
+ impl<'a> Iterator for BatchIterator<'a> {
+@@ -629,6 +649,10 @@ impl<'a> Iterator for BatchIterator<'a> {
+                     .map(|native_view| native_view.order),
+                 PrimitiveKind::NativeView,
+             ),
++            (
++                self.backdrop_effects_iter.peek().map(|effect| effect.order),
++                PrimitiveKind::BackdropEffect,
++            ),
+         ];
+         orders_and_kinds.sort_by_key(|(order, kind)| (order.unwrap_or(u32::MAX), *kind));
+ 
+@@ -790,6 +814,14 @@ impl<'a> Iterator for BatchIterator<'a> {
+                     native_views_start..native_views_end,
+                 ))
+             }
++            PrimitiveKind::BackdropEffect => {
++                // Each effect reads what was drawn before it, including an
++                // earlier effect, so every effect is a batch of its own.
++                let start = self.backdrop_effects_start;
++                self.backdrop_effects_iter.next();
++                self.backdrop_effects_start = start + 1;
++                Some(PrimitiveBatch::BackdropEffects(start..start + 1))
++            }
+         }
+     }
+ }
+@@ -823,6 +855,7 @@ pub enum PrimitiveBatch {
+     },
+     Surfaces(Range<usize>),
+     NativeViews(Range<usize>),
++    BackdropEffects(Range<usize>),
+ }
+ 
+ impl PrimitiveBatch {
+@@ -856,6 +889,7 @@ impl PrimitiveBatch {
+             }
+             Self::Surfaces(range) => format!("surfaces ({})", range.len()),
+             Self::NativeViews(range) => format!("native views ({})", range.len()),
++            Self::BackdropEffects(range) => format!("backdrop effects ({})", range.len()),
+         }
+     }
+ }
+@@ -1208,6 +1242,53 @@ impl From<PaintNativeView> for Primitive {
+     }
+ }
+ 
++/// A shape filled with a filtered copy of everything drawn beneath it.
++///
++/// The renderer snapshots the frame as drawn so far, then a shader samples
++/// that snapshot to fill the shape. `kind` selects the shader's behavior and
++/// gives `params` their meaning; see [`BackdropFilter`](crate::BackdropFilter).
++#[derive(Clone, Copy, Debug, Default)]
++#[repr(C)]
++pub struct BackdropEffect {
++    /// The effect's position among the scene's other primitives.
++    pub order: DrawOrder,
++    /// 0 for glass, 1 for a ripple.
++    pub kind: u32,
++    /// The shape's bounds.
++    pub bounds: Bounds<ScaledPixels>,
++    /// The clip applied to the shape.
++    pub content_mask: ContentMask<ScaledPixels>,
++    /// The shape's corner radii.
++    pub corner_radii: Corners<ScaledPixels>,
++    /// The tint mixed over the filtered backdrop.
++    pub tint: Hsla,
++    /// A point in device pixels: the ripple's center.
++    pub center: Point<ScaledPixels>,
++    /// Parameters whose meaning depends on `kind`.
++    pub params: BackdropEffectParams,
++}
++
++/// The numeric inputs of a [`BackdropEffect`], in device pixels where they are lengths.
++#[derive(Clone, Copy, Debug, Default)]
++#[repr(C)]
++#[expect(missing_docs)]
++pub struct BackdropEffectParams {
++    pub p0: f32,
++    pub p1: f32,
++    pub p2: f32,
++    pub p3: f32,
++    pub p4: f32,
++    pub p5: f32,
++    pub p6: f32,
++    pub p7: f32,
++}
++
++impl From<BackdropEffect> for Primitive {
++    fn from(effect: BackdropEffect) -> Self {
++        Primitive::BackdropEffect(effect)
++    }
++}
++
+ #[derive(Clone, Copy, Debug, PartialEq)]
+ #[repr(C)]
+ #[expect(missing_docs)]
+diff --git a/crates/gpui/src/window.rs b/crates/gpui/src/window.rs
+index 1e993e6..2323553 100644
+--- a/crates/gpui/src/window.rs
++++ b/crates/gpui/src/window.rs
+@@ -5509,6 +5509,68 @@ impl Window {
+         self.insert_quad(quad);
+     }
+ 
++    /// Fills a rounded rectangle with a filtered copy of everything painted
++    /// before it in this frame, such as a pane of glass or a ripple.
++    ///
++    /// What is painted afterwards is drawn on top, unfiltered. Each filter
++    /// costs a copy of the window's pixels, so use them sparingly.
++    ///
++    /// This method should only be called as part of the paint phase of element drawing.
++    pub fn paint_backdrop_filter(
++        &mut self,
++        bounds: Bounds<Pixels>,
++        corner_radii: Corners<Pixels>,
++        filter: crate::BackdropFilter,
++    ) {
++        self.invalidator.debug_assert_paint();
++
++        let opacity = self.element_opacity();
++        let scale = self.scale_factor();
++        let (kind, tint, center, params) = match filter {
++            crate::BackdropFilter::Glass(glass) => (
++                0,
++                glass.tint,
++                Point::default(),
++                crate::BackdropEffectParams {
++                    p0: glass.blur_radius.0 * scale,
++                    p1: glass.refraction.0 * scale,
++                    p2: glass.bezel_width.0 * scale,
++                    p3: glass.chromatic_aberration,
++                    p4: glass.saturation,
++                    p5: glass.highlight,
++                    p6: 0.,
++                    p7: opacity,
++                },
++            ),
++            crate::BackdropFilter::Ripple(ripple) => (
++                1,
++                ripple.color,
++                ripple.center.scale(scale),
++                crate::BackdropEffectParams {
++                    p0: ripple.radius.0 * scale,
++                    p1: ripple.width.0 * scale,
++                    p2: ripple.amplitude.0 * scale,
++                    p3: ripple.chromatic_aberration,
++                    p4: ripple.fill,
++                    p5: 0.,
++                    p6: 0.,
++                    p7: opacity,
++                },
++            ),
++        };
++        let effect = crate::BackdropEffect {
++            order: 0,
++            kind,
++            bounds: self.snap_bounds(bounds),
++            content_mask: self.snapped_content_mask(),
++            corner_radii: corner_radii.scale(scale),
++            tint,
++            center,
++            params,
++        };
++        self.next_frame.scene.insert_primitive(effect);
++    }
++
+     fn insert_quad(&mut self, quad: Quad) {
+         let has_background = !quad.background.is_transparent();
+         let has_border =
+diff --git a/crates/gpui_platform_apple/build.rs b/crates/gpui_platform_apple/build.rs
+index 00283b6..4255b93 100644
+--- a/crates/gpui_platform_apple/build.rs
++++ b/crates/gpui_platform_apple/build.rs
+@@ -63,6 +63,9 @@ mod apple_build {
+             "PolychromeSprite".into(),
+             "SurfaceInputIndex".into(),
+             "SurfaceBounds".into(),
++            "BackdropEffectInputIndex".into(),
++            "BackdropEffect".into(),
++            "BackdropEffectParams".into(),
+             "TransformationMatrix".into(),
+         ]);
+         config.no_includes = true;
+diff --git a/crates/gpui_platform_apple/src/metal_renderer.rs b/crates/gpui_platform_apple/src/metal_renderer.rs
+index 72f4643..1b69586 100644
+--- a/crates/gpui_platform_apple/src/metal_renderer.rs
++++ b/crates/gpui_platform_apple/src/metal_renderer.rs
+@@ -30,7 +30,8 @@ use objc2_metal::{
+     MTLTextureUsage, MTLViewport,
+ };
+ #[cfg(any(test, feature = "bench-support", feature = "test-support"))]
+-use objc2_metal::{MTLBlitCommandEncoder, MTLOrigin, MTLRegion, MTLSize};
++use objc2_metal::MTLRegion;
++use objc2_metal::{MTLBlitCommandEncoder, MTLOrigin, MTLSize};
+ use objc2_quartz_core::{CAMetalDrawable, CAMetalLayer};
+ use parking_lot::Mutex;
+ 
+@@ -137,6 +138,9 @@ pub struct MetalRenderer {
+     polychrome_sprites_pipeline_state: Retained<ProtocolObject<dyn MTLRenderPipelineState>>,
+     surfaces_pipeline_state: Retained<ProtocolObject<dyn MTLRenderPipelineState>>,
+     native_views_pipeline_state: Retained<ProtocolObject<dyn MTLRenderPipelineState>>,
++    backdrop_effects_pipeline_state: Retained<ProtocolObject<dyn MTLRenderPipelineState>>,
++    /// A mipmapped copy of the frame as drawn so far, which backdrop effects sample.
++    backdrop_texture: Option<Retained<ProtocolObject<dyn MTLTexture>>>,
+     depth_write_state: Retained<ProtocolObject<dyn MTLDepthStencilState>>,
+     depth_test_state: Retained<ProtocolObject<dyn MTLDepthStencilState>>,
+     depth_texture: Option<Retained<ProtocolObject<dyn MTLTexture>>>,
+@@ -200,7 +204,8 @@ impl MetalRenderer {
+         // Allow texture reading for visual tests and UI automation screenshots
+         // (captures without ScreenCaptureKit). Only debug builds pay the
+         // presentation cost, even when `test-support` is compiled in.
+-        #[cfg(all(feature = "test-support", debug_assertions))]
++        // Backdrop effects also read the frame back, to filter what is drawn
++        // beneath them, so this fork always allows it.
+         layer.setFramebufferOnly(false);
+         layer.setNeedsDisplayOnBoundsChange(true);
+         // UIKit sizes a view's backing layer itself; only AppKit-hosted
+@@ -362,6 +367,15 @@ impl MetalRenderer {
+             MTLPixelFormat::BGRA8Unorm,
+             false,
+         )?;
++        let backdrop_effects_pipeline_state = build_pipeline_state(
++            &device,
++            &library,
++            "backdrop_effects",
++            "backdrop_effect_vertex",
++            "backdrop_effect_fragment",
++            MTLPixelFormat::BGRA8Unorm,
++            true,
++        )?;
+ 
+         let depth_write_state = build_depth_stencil_state(&device, true)?;
+         let depth_test_state = build_depth_stencil_state(&device, false)?;
+@@ -404,6 +418,8 @@ impl MetalRenderer {
+             polychrome_sprites_pipeline_state,
+             surfaces_pipeline_state,
+             native_views_pipeline_state,
++            backdrop_effects_pipeline_state,
++            backdrop_texture: None,
+             depth_write_state,
+             depth_test_state,
+             depth_texture: None,
+@@ -718,36 +734,57 @@ impl MetalRenderer {
+         let alpha = if self.opaque { 1. } else { 0. };
+         let depth_texture = self.depth_texture_matching(texture)?;
+ 
+-        let command_encoder = new_command_encoder_for_texture(
+-            &command_buffer,
+-            texture,
+-            &depth_texture,
+-            viewport_size,
+-            MTLClearColor {
+-                red: 0.,
+-                green: 0.,
+-                blue: 0.,
+-                alpha,
+-            },
+-        )?;
++        let clear_color = MTLClearColor {
++            red: 0.,
++            green: 0.,
++            blue: 0.,
++            alpha,
++        };
+         let depth_scale = quad_depth_scale(scene.quads.len());
+-        // SAFETY: Metal copies both values, which match every vertex shader's
+-        // `GlobalInputIndex_ViewportSize` and `GlobalInputIndex_DepthScale` arguments.
+-        unsafe {
+-            command_encoder.setVertexBytes_length_atIndex(
+-                ptr::NonNull::from(&viewport_size).cast(),
+-                mem::size_of_val(&viewport_size),
+-                GlobalInputIndex::ViewportSize as usize,
+-            );
+-            command_encoder.setVertexBytes_length_atIndex(
+-                ptr::NonNull::from(&depth_scale).cast(),
+-                mem::size_of_val(&depth_scale),
+-                GlobalInputIndex::DepthScale as usize,
+-            );
+-        }
++        // A backdrop effect reads the frame as drawn so far, so the frame is
++        // drawn in one render pass per effect. The opaque quads are normally
++        // all drawn up front; here each pass draws up front only the ones that
++        // come before the effect that ends it, so that an effect never sees
++        // what is painted above it.
++        let mut opaque_quads_start = 0;
++        let opaque_quads_end = |effect_index: usize| match scene.backdrop_effects.get(effect_index)
++        {
++            Some(effect) => scene
++                .quads
++                .partition_point(|quad| quad.order <= effect.order),
++            None => scene.quads.len(),
++        };
++        let begin_pass = |this: &Self, load: bool, opaque_quads: Range<usize>| {
++            let command_encoder = new_command_encoder_for_texture(
++                &command_buffer,
++                texture,
++                &depth_texture,
++                viewport_size,
++                clear_color,
++                load,
++            )?;
++            // SAFETY: Metal copies both values, which match every vertex shader's
++            // `GlobalInputIndex_ViewportSize` and `GlobalInputIndex_DepthScale` arguments.
++            unsafe {
++                command_encoder.setVertexBytes_length_atIndex(
++                    ptr::NonNull::from(&viewport_size).cast(),
++                    mem::size_of_val(&viewport_size),
++                    GlobalInputIndex::ViewportSize as usize,
++                );
++                command_encoder.setVertexBytes_length_atIndex(
++                    ptr::NonNull::from(&depth_scale).cast(),
++                    mem::size_of_val(&depth_scale),
++                    GlobalInputIndex::DepthScale as usize,
++                );
++            }
++            this.draw_opaque_quads(opaque_quads, instance_bindings, &command_encoder);
++            command_encoder.setDepthStencilState(Some(&this.depth_test_state));
++            anyhow::Ok(command_encoder)
++        };
+ 
+-        self.draw_opaque_quads(scene.quads.len(), instance_bindings, &command_encoder);
+-        command_encoder.setDepthStencilState(Some(&self.depth_test_state));
++        let first_pass_quads = opaque_quads_start..opaque_quads_end(0);
++        opaque_quads_start = first_pass_quads.end;
++        let mut command_encoder = begin_pass(self, false, first_pass_quads)?;
+ 
+         let mut quad_cursor: u32 = 0;
+         let mut path_tile_cursor = 0;
+@@ -821,6 +858,29 @@ impl MetalRenderer {
+                 PrimitiveBatch::NativeViews(range) => {
+                     self.draw_native_views(range, instance_bindings, &command_encoder)
+                 }
++                PrimitiveBatch::BackdropEffects(range) => {
++                    // Close the pass, copy what it drew, and carry on in a new
++                    // pass that keeps the frame's contents.
++                    command_encoder.endEncoding();
++                    let backdrop = self.snapshot_backdrop(&command_buffer, texture)?;
++                    let next_pass_quads = opaque_quads_start..opaque_quads_end(range.end);
++                    opaque_quads_start = next_pass_quads.end;
++                    command_encoder = begin_pass(self, true, next_pass_quads)?;
++                    command_encoder.setViewport(MTLViewport {
++                        originX: 0.0,
++                        originY: 0.0,
++                        width: i32::from(viewport_size.width) as f64,
++                        height: i32::from(viewport_size.height) as f64,
++                        znear,
++                        zfar,
++                    });
++                    self.draw_backdrop_effects(
++                        range,
++                        &backdrop,
++                        instance_bindings,
++                        &command_encoder,
++                    );
++                }
+                 PrimitiveBatch::SubpixelSprites { .. } => unreachable!(),
+             }
+         }
+@@ -863,16 +923,124 @@ impl MetalRenderer {
+         Ok(depth_texture)
+     }
+ 
++    /// Copies `texture` into the mipmapped texture that backdrop effects sample.
++    fn snapshot_backdrop(
++        &mut self,
++        command_buffer: &ProtocolObject<dyn MTLCommandBuffer>,
++        texture: &ProtocolObject<dyn MTLTexture>,
++    ) -> Result<Retained<ProtocolObject<dyn MTLTexture>>> {
++        let backdrop = match &self.backdrop_texture {
++            Some(backdrop)
++                if backdrop.width() == texture.width() && backdrop.height() == texture.height() =>
++            {
++                backdrop.clone()
++            }
++            _ => {
++                let descriptor = MTLTextureDescriptor::new();
++                let largest_side = texture.width().max(texture.height()).max(1);
++                // Blurs sample the smaller levels. Seven are enough for a
++                // radius of a few hundred pixels.
++                let level_count = (largest_side.ilog2() as usize + 1).min(7);
++                // SAFETY: The size is the size of an existing render target, and
++                // the level count is at most the full chain's for that size.
++                unsafe {
++                    descriptor.setWidth(texture.width());
++                    descriptor.setHeight(texture.height());
++                    descriptor.setMipmapLevelCount(level_count);
++                }
++                descriptor.setPixelFormat(MTLPixelFormat::BGRA8Unorm);
++                // Generating mipmaps renders into the texture.
++                descriptor.setUsage(MTLTextureUsage::ShaderRead | MTLTextureUsage::RenderTarget);
++                descriptor.setStorageMode(MTLStorageMode::Private);
++                let backdrop = self
++                    .device
++                    .newTextureWithDescriptor(&descriptor)
++                    .context("allocating backdrop texture")?;
++                self.backdrop_texture = Some(backdrop.clone());
++                backdrop
++            }
++        };
++        let blit = command_buffer
++            .blitCommandEncoder()
++            .context("creating blit command encoder")?;
++        // SAFETY: Both textures are live, share a pixel format and size, and
++        // the copied region is the whole of level zero of each.
++        unsafe {
++            blit.copyFromTexture_sourceSlice_sourceLevel_sourceOrigin_sourceSize_toTexture_destinationSlice_destinationLevel_destinationOrigin(
++                texture,
++                0,
++                0,
++                MTLOrigin { x: 0, y: 0, z: 0 },
++                MTLSize {
++                    width: texture.width(),
++                    height: texture.height(),
++                    depth: 1,
++                },
++                &backdrop,
++                0,
++                0,
++                MTLOrigin { x: 0, y: 0, z: 0 },
++            );
++        }
++        if backdrop.mipmapLevelCount() > 1 {
++            blit.generateMipmapsForTexture(&backdrop);
++        }
++        blit.endEncoding();
++        Ok(backdrop)
++    }
++
++    fn draw_backdrop_effects(
++        &self,
++        effects: Range<usize>,
++        backdrop: &ProtocolObject<dyn MTLTexture>,
++        instance_bindings: &InstanceBindings,
++        command_encoder: &ProtocolObject<dyn MTLRenderCommandEncoder>,
++    ) {
++        if effects.is_empty() {
++            return;
++        }
++
++        command_encoder.setRenderPipelineState(&self.backdrop_effects_pipeline_state);
++        // SAFETY: The scene's effects match the shader layout and slots.
++        // Metal retains the buffer and texture, and writer.finish publishes the instance writes.
++        unsafe {
++            command_encoder.setVertexBuffer_offset_atIndex(
++                Some(&instance_bindings.backdrop_effects.buffer),
++                instance_bindings.backdrop_effects.offset,
++                BackdropEffectInputIndex::Effects as usize,
++            );
++            command_encoder.setFragmentBuffer_offset_atIndex(
++                Some(&instance_bindings.backdrop_effects.buffer),
++                instance_bindings.backdrop_effects.offset,
++                BackdropEffectInputIndex::Effects as usize,
++            );
++            command_encoder.setFragmentTexture_atIndex(
++                Some(backdrop),
++                BackdropEffectInputIndex::BackdropTexture as usize,
++            );
++            command_encoder.drawPrimitives_vertexStart_vertexCount_instanceCount_baseInstance(
++                MTLPrimitiveType::TriangleStrip,
++                0,
++                4,
++                effects.len(),
++                effects.start,
++            );
++        }
++    }
++
++    /// Draws the opaque quads in `quads`, front to back.
+     fn draw_opaque_quads(
+         &self,
+-        quad_count: usize,
++        quads: Range<usize>,
+         instance_bindings: &InstanceBindings,
+         command_encoder: &ProtocolObject<dyn MTLRenderCommandEncoder>,
+     ) {
+-        if quad_count == 0 {
++        if quads.is_empty() {
+             return;
+         }
+-        let quad_count_value = quad_count as u32;
++        // The shader counts instances down from this, so the range's last quad is drawn first.
++        let quad_count_value = quads.end as u32;
++        let quad_count = quads.len();
+ 
+         command_encoder.setRenderPipelineState(&self.opaque_quads_pipeline_state);
+         command_encoder.setDepthStencilState(Some(&self.depth_write_state));
+@@ -1291,6 +1459,7 @@ fn new_command_encoder_for_texture(
+     depth_texture: &ProtocolObject<dyn MTLTexture>,
+     viewport_size: Size<DevicePixels>,
+     clear_color: MTLClearColor,
++    keep_contents: bool,
+ ) -> Result<Retained<ProtocolObject<dyn MTLRenderCommandEncoder>>> {
+     let render_pass_descriptor = MTLRenderPassDescriptor::new();
+     // SAFETY: Index zero is within the render pass's color attachment array.
+@@ -1301,7 +1470,11 @@ fn new_command_encoder_for_texture(
+     };
+     color_attachment.setTexture(Some(texture));
+     color_attachment.setStoreAction(MTLStoreAction::Store);
+-    color_attachment.setLoadAction(MTLLoadAction::Clear);
++    color_attachment.setLoadAction(if keep_contents {
++        MTLLoadAction::Load
++    } else {
++        MTLLoadAction::Clear
++    });
+     color_attachment.setClearColor(clear_color);
+ 
+     let depth_attachment = render_pass_descriptor.depthAttachment();
+@@ -1423,6 +1596,7 @@ struct InstanceBindings {
+     polychrome_sprites: InstanceBinding,
+     surfaces: InstanceBinding,
+     native_views: InstanceBinding,
++    backdrop_effects: InstanceBinding,
+ }
+ 
+ fn write_instances(scene: &Scene, writer: &mut InstanceBufferWriter) -> Result<InstanceBindings> {
+@@ -1451,6 +1625,7 @@ fn write_instances(scene: &Scene, writer: &mut InstanceBufferWriter) -> Result<I
+                 content_mask: native_view.content_mask,
+             }
+         }))?,
++        backdrop_effects: writer.write(&scene.backdrop_effects)?,
+     })
+ }
+ 
+@@ -1630,6 +1805,12 @@ enum SurfaceInputIndex {
+     CbCrTexture = 5,
+ }
+ 
++#[repr(C)]
++enum BackdropEffectInputIndex {
++    Effects = 2,
++    BackdropTexture = 3,
++}
++
+ #[repr(C)]
+ enum PathTileInputIndex {
+     Tiles = 2,
+diff --git a/crates/gpui_platform_apple/src/shaders.metal b/crates/gpui_platform_apple/src/shaders.metal
+index 0575768..1c10222 100644
+--- a/crates/gpui_platform_apple/src/shaders.metal
++++ b/crates/gpui_platform_apple/src/shaders.metal
+@@ -1352,3 +1352,156 @@ bool has_border(Edges_ScaledPixels border_widths) {
+ bool is_shaped(Quad quad) {
+   return has_rounded_corners(quad.corner_radii) || has_border(quad.border_widths);
+ }
++
++// Backdrop effects: shapes filled from a mipmapped copy of the frame as it
++// was drawn before them.
++
++struct BackdropEffectVertexOutput {
++  float4 position [[position]];
++  uint effect_id [[flat]];
++};
++
++vertex BackdropEffectVertexOutput backdrop_effect_vertex(
++    uint vertex_id [[vertex_id]], uint effect_id [[instance_id]],
++    constant BackdropEffect *effects [[buffer(BackdropEffectInputIndex_Effects)]],
++    constant Size_DevicePixels *viewport_size
++    [[buffer(GlobalInputIndex_ViewportSize)]]) {
++  float2 unit_vertex = float2(float(vertex_id & 1u), 0.5 * float(vertex_id & 2u));
++  BackdropEffect effect = effects[effect_id];
++  ClippedVertex clipped = clip_to_mask(unit_vertex, effect.bounds,
++                                       effect.content_mask.bounds);
++  return BackdropEffectVertexOutput{
++      to_device_position_impl(clipped.position, viewport_size), effect_id};
++}
++
++// Samples the backdrop around a point given in device pixels, blurred by
++// roughly a Gaussian of the given sigma. The taps are spread over a disc and
++// read from a mip level coarse enough to cover the gaps between them.
++float3 sample_backdrop(texture2d<float> backdrop, float2 point, float blur) {
++  constexpr sampler backdrop_sampler(mag_filter::linear, min_filter::linear,
++                                     mip_filter::linear,
++                                     address::clamp_to_edge);
++  float2 texel =
++      1. / float2(float(backdrop.get_width()), float(backdrop.get_height()));
++  if (blur < 0.5) {
++    return backdrop.sample(backdrop_sampler, point * texel, level(0.)).rgb;
++  }
++
++  const int TAP_COUNT = 24;
++  const float GOLDEN_ANGLE = 2.39996323;
++  float lod = max(0., log2(blur) - 0.75);
++  float3 total = float3(0.);
++  float total_weight = 0.;
++  for (int tap = 0; tap < TAP_COUNT; tap++) {
++    float fraction = (float(tap) + 0.5) / float(TAP_COUNT);
++    float distance = sqrt(fraction) * 2.;
++    float angle = float(tap) * GOLDEN_ANGLE;
++    float2 offset = float2(cos(angle), sin(angle)) * distance * blur;
++    float weight = exp(-0.5 * distance * distance);
++    total += weight * backdrop
++                          .sample(backdrop_sampler, (point + offset) * texel,
++                                  level(lod))
++                          .rgb;
++    total_weight += weight;
++  }
++  return total / total_weight;
++}
++
++// Samples the backdrop at a displaced point, separating the color channels
++// along the displacement.
++float3 sample_backdrop_displaced(texture2d<float> backdrop, float2 point,
++                                 float2 displacement, float separation,
++                                 float blur) {
++  if (separation <= 0. || dot(displacement, displacement) < 0.25) {
++    return sample_backdrop(backdrop, point + displacement, blur);
++  }
++  float red =
++      sample_backdrop(backdrop, point + displacement * (1. + separation), blur).r;
++  float green = sample_backdrop(backdrop, point + displacement, blur).g;
++  float blue =
++      sample_backdrop(backdrop, point + displacement * (1. - separation), blur).b;
++  return float3(red, green, blue);
++}
++
++fragment float4 backdrop_effect_fragment(
++    BackdropEffectVertexOutput input [[stage_in]],
++    constant BackdropEffect *effects [[buffer(BackdropEffectInputIndex_Effects)]],
++    texture2d<float> backdrop [[texture(BackdropEffectInputIndex_BackdropTexture)]]) {
++  BackdropEffect effect = effects[input.effect_id];
++  float2 point = input.position.xy;
++  float4 tint = hsla_to_rgba(effect.tint);
++  float opacity = effect.params.p7;
++
++  float shape_distance = quad_sdf(point, effect.bounds, effect.corner_radii);
++  float coverage = saturate(0.5 - shape_distance);
++  float3 color;
++
++  if (effect.kind == 0u) {
++    // Glass.
++    float blur = effect.params.p0;
++    float refraction = effect.params.p1;
++    float half_min_side =
++        0.5 * min(effect.bounds.size.width, effect.bounds.size.height);
++    float bezel = clamp(effect.params.p2, 1., max(half_min_side, 1.));
++    float separation = effect.params.p3;
++    float saturation = effect.params.p4;
++    float highlight = effect.params.p5;
++
++    // The outward normal of the shape's edge, from the distance field's slope.
++    float2 slope = float2(
++        quad_sdf(point + float2(1., 0.), effect.bounds, effect.corner_radii) -
++            quad_sdf(point - float2(1., 0.), effect.bounds, effect.corner_radii),
++        quad_sdf(point + float2(0., 1.), effect.bounds, effect.corner_radii) -
++            quad_sdf(point - float2(0., 1.), effect.bounds, effect.corner_radii));
++    float2 normal = dot(slope, slope) > 1e-8 ? normalize(slope) : float2(0.);
++
++    // The bezel is a quarter circle in cross section: flat where it meets the
++    // pane's interior and vertical at the edge. Its slope bends light inward.
++    float depth = saturate(-shape_distance / bezel);
++    float rim = 1. - depth;
++    float lens = 1. - sqrt(max(0., 1. - rim * rim));
++    float2 displacement = -normal * refraction * lens;
++
++    color = sample_backdrop_displaced(backdrop, point, displacement,
++                                      separation, blur);
++    float luminance = dot(color, float3(0.2126, 0.7152, 0.0722));
++    color = saturate(mix(float3(luminance), color, saturation));
++    color = mix(color, tint.rgb, tint.a);
++
++    // Light comes from the top left, and catches the rim there and, more
++    // weakly, where it leaves at the bottom right.
++    float facing = dot(normal, normalize(float2(-1., -1.)));
++    float lit = 0.15 + 0.85 * pow(saturate(facing), 2.) +
++                0.45 * pow(saturate(-facing), 2.);
++    float edge_line = 1. - smoothstep(0., 2.5, -shape_distance);
++    float glow = pow(rim, 4.);
++    color += highlight * lit * (0.75 * edge_line + 0.2 * glow);
++    // The far side of the bezel is slightly shaded.
++    color *= 1. - 0.12 * highlight * glow * saturate(-facing);
++  } else {
++    // Ripple.
++    float radius = effect.params.p0;
++    float width = max(effect.params.p1, 1.);
++    float amplitude = effect.params.p2;
++    float separation = effect.params.p3;
++    float fill = effect.params.p4;
++
++    float2 from_center = point - float2(effect.center.x, effect.center.y);
++    float center_distance = length(from_center);
++    float2 direction = from_center / max(center_distance, 1e-4);
++    float band = (center_distance - radius) / width;
++    float envelope = exp(-4. * band * band);
++    // The slope of the envelope, scaled to peak at one: the backdrop is
++    // pulled toward the crest from both sides.
++    float wave = -4.6633 * band * envelope;
++    float2 displacement = direction * amplitude * wave;
++
++    color = sample_backdrop_displaced(backdrop, point, displacement,
++                                      separation, 0.);
++    float passed = 1. - smoothstep(-0.5, 0.5, band);
++    color = mix(color, tint.rgb, saturate(fill) * passed);
++    color += tint.rgb * tint.a * envelope;
++  }
++
++  return float4(saturate(color), coverage * opacity);
++}
+diff --git a/crates/gpui_renderer_d3d11/src/directx_renderer.rs b/crates/gpui_renderer_d3d11/src/directx_renderer.rs
+index 56c05c8..7e3e1af 100644
+--- a/crates/gpui_renderer_d3d11/src/directx_renderer.rs
++++ b/crates/gpui_renderer_d3d11/src/directx_renderer.rs
+@@ -489,6 +489,8 @@ impl D3D11Renderer {
+                 PrimitiveBatch::Surfaces(range) => self.draw_surfaces(&scene.surfaces[range]),
+                 // Native views are only composited on macOS.
+                 PrimitiveBatch::NativeViews(_) => Ok(()),
++                // Backdrop effects are only implemented by the Metal renderer.
++                PrimitiveBatch::BackdropEffects(_) => Ok(()),
+             }
+             .with_context(|| {
+                 format!(
+diff --git a/crates/gpui_renderer_wgpu/src/wgpu_renderer.rs b/crates/gpui_renderer_wgpu/src/wgpu_renderer.rs
+index b25f2f4..26b57eb 100644
+--- a/crates/gpui_renderer_wgpu/src/wgpu_renderer.rs
++++ b/crates/gpui_renderer_wgpu/src/wgpu_renderer.rs
+@@ -1562,6 +1562,8 @@ impl WgpuRendererCore {
+                     PrimitiveBatch::Surfaces(_surfaces) => {}
+                     // Native views are only composited by the Metal renderer.
+                     PrimitiveBatch::NativeViews(_) => {}
++                    // Backdrop effects are only implemented by the Metal renderer.
++                    PrimitiveBatch::BackdropEffects(_) => {}
+                 }
+             }
+             if let Some(queries) = queries {

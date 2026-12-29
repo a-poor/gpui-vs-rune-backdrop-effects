@@ -1,0 +1,3 @@
+target/
+# The patched gpui checkout. Recreate it with scripts/setup-gpui.sh.
+/vendor/

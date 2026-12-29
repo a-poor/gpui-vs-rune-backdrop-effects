@@ -1,0 +1,15 @@
+[package]
+name = "gpui-demo"
+version = "0.1.0"
+edition = "2024"
+
+[features]
+# Lets the demo render its window to PNG files (set GLASS_SHOT=<dir>).
+screenshot = ["gpui/test-support", "gpui_platform/test-support", "dep:image"]
+
+[dependencies]
+anyhow = "1"
+# A fork of gpui 0.3.0 with a backdrop-filter primitive. See ../README.md.
+gpui = { path = "../vendor/gpui/crates/gpui" }
+gpui_platform = { path = "../vendor/gpui/crates/gpui_platform", features = ["font-kit"] }
+image = { version = "0.25", default-features = false, features = ["png"], optional = true }

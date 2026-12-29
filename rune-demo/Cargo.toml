@@ -1,0 +1,15 @@
+[package]
+name = "rune-demo"
+version = "0.0.1"
+edition = "2024"
+publish = false
+
+# Standalone: do not join a parent workspace.
+[workspace]
+
+[dependencies]
+# Rune is pre-release; every Rune crate must use the same URL and rev.
+rune = { git = "https://github.com/anomalyco/rune", rev = "64f2b7c1ce1d2d074028677a861c920e2dcb64ec" }
+rune-fx = { git = "https://github.com/anomalyco/rune", rev = "64f2b7c1ce1d2d074028677a861c920e2dcb64ec" }
+rune-gpu = { git = "https://github.com/anomalyco/rune", rev = "64f2b7c1ce1d2d074028677a861c920e2dcb64ec" }
+bytemuck = "1"
